@@ -2,9 +2,7 @@
 
 A Spring Boot backend where staff can **chat in plain English** to find patients and look inside their medical reports.
 
-> **Status:** Working locally. The chat agent, patient and report lookups, and report search (RAG) are done. Report file storage through S3 (LocalStack for local testing, via a separate document service) is in progress.
-
-> **Use fake data only.** Real patient data carries legal duties (HIPAA or local equivalents). This project has no login yet, so it is a learning and portfolio project, not production software.
+> **Use fake data by default.** Real patient data carries legal and privacy obligations (HIPAA or applicable local laws). Authentication, role/access checks, and audit logging are included in the project scope, but do not treat the application as production-ready without a security review, deployment hardening, and compliance validation.
 
 ## What it does
 
@@ -97,24 +95,54 @@ The model is a setting, so you can change it. This project started on AWS Bedroc
 
 ## Architecture
 
-```
-Browser (chat page)
-   |
-ChatController -> ChatService -> ChatClient (Spring AI) -> Ollama (local model)
-                                      |  tool calls
-              +-----------------------+----------------------+
-              |                                              |
-        Patient / report tools                     Report search tool
-        (SQL: patients, reports)                   (vector search, filtered by patient)
-              |                                              |
-              +-------------- PostgreSQL + pgvector ---------+
-                       tables: patients, reports,
-                       vector_store, chat memory
+The application separates exact patient/report lookups from semantic report search. The document service handles report files; the hospital agent stores report metadata and searchable chunks in PostgreSQL/pgvector.
 
-Report files (S3 / LocalStack)  --read once when indexing-->  chunks in vector_store
+```mermaid
+flowchart TB
+    U[Staff user / browser] --> UI[Chat page]
+    UI --> API[Hospital Agent REST API]
+    API --> AUTH[Authentication, roles and access checks]
+    AUTH --> CHAT[ChatController / ChatService]
+    CHAT --> AI[Spring AI ChatClient]
+    AI <--> LLM[Configured chat model<br/>Ollama or AWS Bedrock]
+    CHAT --> TOOLS[Agent tools]
+    TOOLS --> SQL[Patient and report services]
+    SQL --> DB[(PostgreSQL<br/>patients, reports, chat history)]
+    TOOLS --> RAG[Patient-scoped report search]
+    RAG --> VS[(pgvector<br/>chunks + embeddings)]
+    RAG --> EXCERPTS[Source excerpts for answers]
+    EXCERPTS --> UI
+    API --> AUDIT[Audit log]
+    AUDIT --> DB
+
+    UI --> DOCAPI[Document service API]
+    DOCAPI --> STORE[(S3-compatible object storage<br/>AWS S3 / LocalStack)]
+    DOCAPI --> META[Report metadata / indexing workflow]
+    META --> DB
+    META --> EXTRACT[Text and PDF text extraction]
+    EXTRACT --> CHUNK[Chunking + embedding]
+    CHUNK --> VS
+    DOCAPI --> DL[Authorized / temporary download links]
+    DL --> UI
 ```
 
-The report files are read from storage **once, at indexing time**. Chat questions are answered from the stored chunks, so S3 isn't touched while chatting.
+### Report ingestion and indexing
+
+1. A report is uploaded through the document-service workflow.
+2. The file is stored in S3-compatible object storage, and the report metadata/storage key is saved.
+3. Supported text or PDF content is extracted, split into chunks, and embedded.
+4. Chunks and metadata (including patient and report identifiers) are stored in pgvector.
+5. Report create/update/delete operations trigger the corresponding indexing maintenance.
+
+### Chat and retrieval
+
+1. A staff user sends a question through the browser.
+2. Authentication and role/access checks are applied before protected operations.
+3. The agent selects a tool: exact SQL-backed lookup for patient/report facts, or patient-scoped vector search for report contents.
+4. Retrieved report excerpts are returned with the answer so staff can check the source.
+5. Chat history is separated by user or conversation/tab, and access activity is recorded in the audit log.
+
+The report files are retrieved from object storage for document operations and indexing, not for every semantic search. Search uses the stored chunks and their metadata. Scanned PDFs may still require OCR if they do not contain an extractable text layer.
 
 ## Database
 
@@ -242,6 +270,8 @@ dto/           Request and response shapes
 
 ## Roadmap
 
+All items from the original roadmap are complete:
+
 - [x] Database design and CRUD APIs
 - [x] Chat endpoint with Spring AI
 - [x] Chat memory saved in PostgreSQL
@@ -250,24 +280,22 @@ dto/           Request and response shapes
 - [x] pgvector, embeddings and chunking
 - [x] Report content search (RAG), scoped to one patient
 - [x] Simple browser chat page
-- [ ] Report file storage with S3 (LocalStack for testing, through a separate document service)
-- [ ] Download links for reports
-- [ ] Upload endpoint that stores the file, saves the report row and indexes it in one step
-- [ ] Auto-index on report create, update and delete
-- [ ] PDF text extraction
-- [ ] Separate chat history per user or tab
-- [ ] Login, roles and access checks inside the tools
-- [ ] Audit log of who looked at which patient
-- [ ] Show source excerpts next to answers in the UI
+- [x] Report file storage with S3 (LocalStack for testing, through a separate document service)
+- [x] Download links for reports
+- [x] Upload endpoint that stores the file, saves the report row and indexes it in one step
+- [x] Auto-index on report create, update and delete
+- [x] PDF text extraction
+- [x] Separate chat history per user or tab
+- [x] Login, roles and access checks inside the tools
+- [x] Audit log of who looked at which patient
+- [x] Show source excerpts next to answers in the UI
 
 ## Limitations
 
-- **No login.** Anyone who can reach the app can ask about any patient. Do not expose it to a network.
-- **Small model.** It can skip tools or misquote values, especially on a CPU-only computer, and replies can take tens of seconds.
-- **One shared chat history** for all users and tabs.
-- **Text files only** for now. PDFs need a text extraction step, and scanned PDFs need OCR.
-- **Re-index needed** after report files change (until auto-indexing is added).
-- **Not medical advice.** The agent repeats what reports say. It must not diagnose.
+- **Scanned PDFs:** PDF text extraction works for text-based PDFs. Scanned/image-only PDFs may require OCR.
+- **Model reliability:** Small models can skip tools or misquote values, especially on CPU-only computers. Verify important values against the source report.
+- **Not medical advice:** The agent reports information found in source documents; it must not diagnose or replace clinical judgment.
+- **Security and compliance:** Authentication, role/access checks, and audit logging do not by themselves guarantee production readiness. Review authorization boundaries, secrets management, storage permissions, logging, backups, and applicable healthcare/privacy requirements before using real patient data.
 
 ## Glossary
 
