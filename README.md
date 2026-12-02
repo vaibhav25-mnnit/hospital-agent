@@ -1,10 +1,10 @@
 # Hospital Agent
 
-A Spring Boot backend where staff can **chat in plain English** to find patients and look inside their medical reports.
+**Chat with patient records in plain English.** A Spring Boot app where staff ask questions like *"What was Priya's hemoglobin?"* and an AI agent finds the patient, searches inside their medical reports, and answers only from what the reports say.
 
-> **Use fake data by default.** Real patient data carries legal and privacy obligations (HIPAA or applicable local laws). Authentication, role/access checks, and audit logging are included in the project scope, but do not treat the application as production-ready without a security review, deployment hardening, and compliance validation.
+> **Status: v1.0, feature complete.** Runs fully on your own machine (local AI model, local S3). It uses **fake data only**
 
-## What it does
+<!-- Add a screenshot or GIF of the chat page here: ![Chat demo](docs/chat-demo.png) -->
 
 ```
 You:    Is there a patient named Priya Patel?
@@ -17,175 +17,200 @@ You:    What was her cholesterol?
 Agent:  I couldn't find cholesterol in this patient's reports.
 ```
 
-The last answer matters as much as the first two. The agent must say "not found" instead of making something up.
+The last answer matters most. An AI that says "not found" is safer than one that invents a number.
 
-## Ideas you need (for beginners)
+## What this project shows
 
-**LLM (large language model).** A program that writes text. It knows nothing about your hospital, and it forgets everything between requests.
+| Skill | Where |
+|---|---|
+| AI agents with tool calling | Spring AI `ChatClient` with SQL tools and a report search tool |
+| Retrieval-augmented generation (RAG) | Chunking, embeddings and pgvector search, scoped to one patient |
+| Reducing hallucination | Exact data comes from SQL, "not found" is explicit, answers must cite their source report |
+| Reliable multi-system writes | Upload, database and vector index are kept consistent, with cleanup on failure |
+| Cloud storage | AWS S3 through the AWS SDK, tested locally with LocalStack |
+| Local-first AI | Runs on Ollama, so there is no API cost and no data leaves the machine |
+| Backend fundamentals | REST API, validation, JPA, layered design, Docker |
 
-**Tool calling.** The LLM can't touch your database. Instead, it can *ask* your Java code to run a small function, called a tool (for example "find patients named Rahul"). Your code runs it and hands the result back. The LLM then writes the answer from that result.
+## Features
 
-**Agent.** An LLM that chooses which tool to use, uses the result, and decides what to do next.
-
-**Chunking.** A report can be long, and a search works best on small pieces. So each report is cut into short passages called *chunks*. Our sample reports are tiny, so most become a single chunk.
-
-**Embedding.** A list of numbers that captures the *meaning* of a text. Texts with similar meaning get similar numbers. This lets us search by meaning, not just by matching words. Searching "iron deficiency" finds a sentence about "low ferritin and anemia" even though they share no words.
-
-**Vector store.** A database that stores chunks with their embeddings and finds the closest ones to a question. We use **pgvector**, an add-on that gives PostgreSQL this ability, so one database holds everything.
-
-**RAG (retrieval-augmented generation).** First *retrieve* the relevant chunks, then let the LLM *write an answer* using only those chunks. It's like an open-book exam: the model reads the passage before answering.
+- Chat interface that finds patients and answers questions about their reports
+- Handles ambiguity: two patients named "Rahul Sharma" gets a follow-up question, not a guess
+- Upload a report once, and it is stored, saved and made searchable in a single request
+- Patient and report CRUD API
+- Chat memory in PostgreSQL, so follow-ups like "show his reports" work
+- Switchable AI provider (Ollama here, Bedrock or Gemini by configuration)
 
 ## How it works
 
-The agent has two kinds of tools, because there are two kinds of questions.
+### Big picture
 
-| Question type | Example | How it's answered |
+```mermaid
+flowchart LR
+    User["Staff user<br/>browser chat page"] --> App["Hospital Agent<br/>Spring Boot + Spring AI"]
+    App <--> LLM["Chat model<br/>Ollama, runs locally"]
+    App --> Embed["Embedding model<br/>Ollama, runs locally"]
+    App --> S3[("S3 or LocalStack<br/>report files")]
+    subgraph PG["PostgreSQL with pgvector"]
+        T[("patients, reports,<br/>chat history")]
+        V[("report chunks<br/>and embeddings")]
+    end
+    App --> T
+    App --> V
+```
+
+The app answers two kinds of questions in two different ways:
+
+| Question | Example | Answered by |
 |---|---|---|
-| **Exact records** | "Find Rahul", "list her reports", "his phone number" | SQL tools query PostgreSQL directly. Results are exact. |
-| **What's inside a report** | "What was the hemoglobin?", "Does she have anemia?" | Search tool looks through report text (RAG). |
+| Exact records | "Find Rahul", "list her reports", "his phone number" | **SQL tools**, because ids, dates and phone numbers must be exact |
+| What is inside a report | "What was the hemoglobin?", "Does she have anemia?" | **Search tool (RAG)**, which finds passages by meaning |
 
-Why two paths? Exact facts like ids, dates and phone numbers must never be "close enough". A similarity search can return a near match, which is wrong for these. Vector search is only used where meaning matters.
+### Asking a question
 
-### Flow 1: Indexing (happens when reports are loaded)
+The AI model never touches the database. It asks the app to run a tool, and the app runs it.
 
+```mermaid
+sequenceDiagram
+    participant U as Staff user
+    participant A as Agent (Spring AI)
+    participant L as LLM
+    participant D as PostgreSQL
+    participant V as pgvector
+    U->>A: What was Priya's hemoglobin?
+    A->>L: Question, tool list and chat history
+    L-->>A: Call findPatients("Priya")
+    A->>D: SQL query
+    D-->>A: Exact rows (Priya Patel, id 3)
+    A->>L: Tool result
+    L-->>A: Call searchReportContent(3, "hemoglobin")
+    A->>V: Similarity search, filtered to patient 3 only
+    V-->>A: Matching report passages
+    A->>L: Passages
+    L-->>A: Short answer based on the passages
+    A-->>U: 10.9 g/dL (low), Blood Test 2026-09-01
 ```
-Report file (text) -> add a header (type + date) -> cut into chunks
-   -> turn each chunk into an embedding -> save in the vector store
-      together with metadata: patient id, report id, type, date
+
+The patient filter is applied **in Java code**, not in the prompt, so the model cannot search another patient's reports.
+
+### Uploading a report
+
+One request does everything, and the response comes back only when the report is searchable.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Hospital Agent
+    participant S as S3
+    participant D as PostgreSQL
+    participant E as Embedding model
+    participant V as pgvector
+    C->>A: POST report (file, type, date) for a patient
+    A->>A: Validate patient, size and that the file is real text
+    A->>S: Upload file under a server-generated key
+    A->>D: Save report row (status PENDING)
+    A->>S: Fetch the file back and compare its SHA-256
+    A->>A: Split the text into chunks
+    A->>E: Create an embedding for each chunk
+    A->>V: Store chunks tagged with patient id and report id
+    A->>D: Mark report INDEXED
+    A-->>C: 201 Created
+    Note over A,V: If any step fails, vectors, row and file are removed and the client gets 502
 ```
 
-Each chunk is saved with its **patient id**. That label is what keeps one patient's data separate from another's.
+**Why it is built this way.** A database transaction cannot undo an S3 upload, so the code does the steps in order and cleans up in reverse if something fails. Nothing is left half-saved.
 
-### Flow 2: Asking (happens on every chat message)
+| Step that fails | What gets cleaned up |
+|---|---|
+| Validation | Nothing was touched yet |
+| S3 upload | Nothing to clean |
+| Saving the row | The uploaded file |
+| Fetch or checksum | Row and file |
+| Chunking or embedding | Vectors, row and file |
 
+### The data
+
+```mermaid
+erDiagram
+    PATIENTS ||--o{ REPORTS : has
+    REPORTS ||--o{ VECTOR_STORE : "indexed as chunks"
+    PATIENTS {
+        bigint id PK
+        string full_name
+        date dob
+        string gender
+        string phone
+    }
+    REPORTS {
+        bigint id PK
+        bigint patient_id FK
+        string report_type
+        date report_date
+        string s3_key
+        string index_status
+        int chunk_count
+    }
+    VECTOR_STORE {
+        uuid id PK
+        text content
+        json metadata
+        vector embedding
+    }
 ```
-Your question
-   -> the LLM decides which tool to call
-   -> tool runs (SQL query, or search of the vector store)
-   -> result goes back to the LLM
-   -> the LLM writes a short answer
-```
 
-For a report question, the agent first finds the patient (SQL), then searches only that patient's chunks (vector store).
+Report files live in S3. The `reports` table stores only the file's key. `vector_store` and the chat history table are created automatically by Spring AI.
 
-### Keeping answers honest
+## Keeping answers honest
 
-Small local models can invent plausible-looking facts (called *hallucination*). During testing, the agent once described a "Lipid Panel" that did not exist. These safeguards were added:
+Small AI models can state made-up facts with total confidence. In an early test, this agent invented a "Lipid Panel" report that did not exist. These safeguards came out of that:
 
-- **The patient filter lives in code, not in the prompt.** The model can't search across other patients' reports.
-- **Exact data bypasses the model's wording.** Tools for patient lists and reports return the database result directly.
-- **"Not found" is explicit.** If no retrieved passage mentions the item asked about, the search tool says so, and the model is told not to guess.
-- **Prompt rules:** answer only from retrieved text, always name the source report, quote numbers exactly.
-- **Short chat memory,** so one wrong answer doesn't snowball into later ones.
+- **Exact facts never go through the model's wording.** Patient and report lists come straight from SQL.
+- **Patient filter in code.** Search is limited to one patient by the application, not by a prompt.
+- **Explicit "not found".** If no retrieved passage mentions the item asked about, the tool says so, and the model is told not to guess.
+- **Prompt rules.** Answer only from retrieved text, name the source report, quote numbers exactly.
+- **Short chat memory.** One wrong answer can't snowball into later ones.
 
-These reduce mistakes but don't eliminate them. Always check important values against the source report.
+These reduce mistakes but don't remove them. Always check important values against the source report.
 
 ## Tech stack
 
-- Java 21, Spring Boot 4 (Web MVC, Data JPA, Validation)
-- Spring AI 2.x
-- PostgreSQL 17 with the **pgvector** extension (Docker)
-- **Ollama** for local models, with no cost and no data leaving your machine:
-    - chat model: `gemma4:e2b`
-    - embedding model: `nomic-embed-text` (768 numbers per embedding)
-- Maven
-- In progress: S3-compatible storage (LocalStack for local testing) through a separate document service
-
-The model is a setting, so you can change it. This project started on AWS Bedrock and was moved to Ollama to avoid cost. Spring AI makes switching providers mostly a dependency and configuration change.
-
-## Architecture
-
-The application separates exact patient/report lookups from semantic report search. The document service handles report files; the hospital agent stores report metadata and searchable chunks in PostgreSQL/pgvector.
-
-```mermaid
-flowchart TB
-    U[Staff user / browser] --> UI[Chat page]
-    UI --> API[Hospital Agent REST API]
-    API --> AUTH[Authentication, roles and access checks]
-    AUTH --> CHAT[ChatController / ChatService]
-    CHAT --> AI[Spring AI ChatClient]
-    AI <--> LLM[Configured chat model<br/>Ollama or AWS Bedrock]
-    CHAT --> TOOLS[Agent tools]
-    TOOLS --> SQL[Patient and report services]
-    SQL --> DB[(PostgreSQL<br/>patients, reports, chat history)]
-    TOOLS --> RAG[Patient-scoped report search]
-    RAG --> VS[(pgvector<br/>chunks + embeddings)]
-    RAG --> EXCERPTS[Source excerpts for answers]
-    EXCERPTS --> UI
-    API --> AUDIT[Audit log]
-    AUDIT --> DB
-
-    UI --> DOCAPI[Document service API]
-    DOCAPI --> STORE[(S3-compatible object storage<br/>AWS S3 / LocalStack)]
-    DOCAPI --> META[Report metadata / indexing workflow]
-    META --> DB
-    META --> EXTRACT[Text and PDF text extraction]
-    EXTRACT --> CHUNK[Chunking + embedding]
-    CHUNK --> VS
-    DOCAPI --> DL[Authorized / temporary download links]
-    DL --> UI
-```
-
-### Report ingestion and indexing
-
-1. A report is uploaded through the document-service workflow.
-2. The file is stored in S3-compatible object storage, and the report metadata/storage key is saved.
-3. Supported text or PDF content is extracted, split into chunks, and embedded.
-4. Chunks and metadata (including patient and report identifiers) are stored in pgvector.
-5. Report create/update/delete operations trigger the corresponding indexing maintenance.
-
-### Chat and retrieval
-
-1. A staff user sends a question through the browser.
-2. Authentication and role/access checks are applied before protected operations.
-3. The agent selects a tool: exact SQL-backed lookup for patient/report facts, or patient-scoped vector search for report contents.
-4. Retrieved report excerpts are returned with the answer so staff can check the source.
-5. Chat history is separated by user or conversation/tab, and access activity is recorded in the audit log.
-
-The report files are retrieved from object storage for document operations and indexing, not for every semantic search. Search uses the stored chunks and their metadata. Scanned PDFs may still require OCR if they do not contain an extractable text layer.
-
-## Database
-
-One PostgreSQL database (`hospital`) holds four things:
-
-| Table | Purpose |
+| Area | Technology |
 |---|---|
-| `patients` | One row per patient |
-| `reports` | One row per report, linked to a patient. Stores the file's storage key (`s3_key`), not the file itself. |
-| `vector_store` | Report chunks and their embeddings (created automatically by Spring AI) |
-| `spring_ai_chat_memory` | Chat history (created automatically) |
+| Backend | Java 21, Spring Boot 4 (Web MVC, Data JPA, Validation), Maven |
+| AI | Spring AI 2.x |
+| Models | Ollama: `gemma4:e2b` (chat), `nomic-embed-text` (embeddings, 768 dimensions) |
+| Database | PostgreSQL 17 with the pgvector extension |
+| Files | AWS S3 via AWS SDK for Java v2, LocalStack for local use |
+| Tooling | Docker, plain HTML and JavaScript chat page |
 
-You create `patients` and `reports` yourself. Their SQL is in the project's `db` folder or in the setup notes. The other two tables are created at startup.
+## Run it locally
 
-## Getting started
+You need JDK 21+, Maven, Docker, [Ollama](https://ollama.com) and [LocalStack](https://www.localstack.cloud) (with port 4566 available).
 
-### Prerequisites
-
-JDK 21+, Maven, Docker, and [Ollama](https://ollama.com).
-
-### 1. Start PostgreSQL with pgvector
-
-A normal Postgres image does **not** include pgvector, so use the pgvector image:
+**1. Start PostgreSQL with pgvector.** A normal Postgres image does not include it.
 
 ```bash
 docker run --name hospital-pgvector -e POSTGRES_USER=admin_user -e POSTGRES_PASSWORD=password \
   -e POSTGRES_DB=hospital -p 5001:5432 -d pgvector/pgvector:pg17
 ```
 
-Then create the `patients` and `reports` tables and add some fake rows.
+Then create the `patients` and `reports` tables (SQL below) and add some fake rows.
 
-### 2. Download the AI models
+**2. Download the models.** The chat model must support tool calling (check for `tools` in `ollama show <model>`).
 
 ```bash
 ollama pull gemma4:e2b
 ollama pull nomic-embed-text
 ```
 
-The chat model must support **tool calling**. Check with `ollama show <model>` and look for `tools` under Capabilities. A 4.6B model like this one is small and can be slow on a CPU-only computer. A larger model gives better answers but needs more memory.
+**3. Create the S3 bucket in LocalStack.**
 
-### 3. Configure environment variables
+```bash
+aws --endpoint-url=http://localhost:4566 s3 mb s3://patient-reports
+```
 
-Copy `.env.example` to `.env` and fill in your values:
+LocalStack accepts any dummy credentials (for example `test` / `test`).
+
+**4. Configure.** Copy `.env.example` to `.env`:
 
 ```
 DB_URL=jdbc:postgresql://localhost:5001/hospital
@@ -193,121 +218,115 @@ DB_USERNAME=admin_user
 DB_PASSWORD=password
 ```
 
+The S3 settings live in `application.properties`:
+
+| Setting | Local value |
+|---|---|
+| `app.s3.bucket` | `patient-reports` |
+| `app.s3.region` | `us-east-1` |
+| `app.s3.endpoint` | `http://localhost:4566` (remove for real AWS) |
+| `app.s3.access-key` / `secret-key` | `test` / `test` (remove for real AWS and use an IAM role) |
+| `spring.ai.vectorstore.pgvector.dimensions` | `768`, which must match the embedding model |
+
 Never commit `.env`.
 
-### 4. Run
+**5. Run.**
 
 ```bash
 mvn spring-boot:run
 ```
 
-Open the chat page at `http://localhost:<port>/` (the port is `server.port` in `application.properties`).
+Open `http://localhost:5555/` (the port is `server.port`).
 
-### 5. Index the reports
+```sql
+CREATE TABLE patients (
+  id          BIGSERIAL PRIMARY KEY,
+  full_name   VARCHAR(150) NOT NULL,
+  dob         DATE,
+  gender      VARCHAR(10),
+  phone       VARCHAR(20),
+  created_at  TIMESTAMP NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_patients_name ON patients (lower(full_name));
 
-After loading report files, build the searchable chunks:
-
-```bash
-curl -X POST http://localhost:<port>/api/admin/reindex
+CREATE TABLE reports (
+  id           BIGSERIAL PRIMARY KEY,
+  patient_id   BIGINT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  report_type  VARCHAR(80) NOT NULL,
+  report_date  DATE NOT NULL,
+  s3_key       VARCHAR(300) NOT NULL,
+  index_status VARCHAR(12) NOT NULL DEFAULT 'PENDING',
+  chunk_count  INT NOT NULL DEFAULT 0,
+  created_at   TIMESTAMP NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_reports_patient ON reports (patient_id);
 ```
-
-Run this again whenever report files change. The command rebuilds everything from the database, so it's safe to repeat.
-
-## Key settings
-
-| Setting | Meaning |
-|---|---|
-| `spring.ai.ollama.chat.options.model` | Chat model name |
-| `spring.ai.ollama.embedding.options.model` | Embedding model name |
-| `spring.ai.vectorstore.pgvector.dimensions` | Must match the embedding model (768 here). A mismatch is the most common vector-store error. |
-| `spring.ai.vectorstore.pgvector.initialize-schema` | Lets Spring AI create the vector table |
-| `spring.ai.model.chat` / `.embedding` | Selects which provider to use when several are on the classpath |
-
-## REST API
-
-**Chat and agent**
-
-| Method | URL | Description |
-|---|---|---|
-| POST | `/api/chat` | Send `{"message": "..."}` and get `{"reply": "..."}` |
-| POST | `/api/admin/reindex` | Rebuild the report chunks (no login yet, development only) |
-
-**Patients and reports (CRUD)**
-
-| Method | URL | Description |
-|---|---|---|
-| GET | `/api/patients?name=rahul` | Search patients by name (all if no name) |
-| GET / PUT / DELETE | `/api/patients/{id}` | Read, update or delete a patient |
-| POST | `/api/patients` | Create a patient |
-| GET / POST | `/api/patients/{id}/reports` | List or add a patient's reports |
-| GET / PUT / DELETE | `/api/reports/{id}` | Read, update or delete a report |
 
 ## Try it
 
-The sample data is designed to test the tricky cases: two patients with the same name, and questions with known answers.
+Upload a text report for a patient (PowerShell):
+
+```powershell
+curl.exe -X POST http://localhost:5555/api/patients/4/reports -F "reportType=Blood Test" -F "reportDate=2026-12-01" -F "file=@report.txt;type=text/plain"
+```
+
+A `201` response with `"indexStatus": "INDEXED"` and a chunk count means the file is stored and searchable. Then ask in the chat page:
 
 | Ask | Expected |
 |---|---|
-| "Is there a patient named Rahul Sharma?" | Two matches (ids 1 and 2), and it asks which one |
-| "The one born in 1990. What was his cholesterol?" | 185 mg/dL from his blood test |
-| "What did the MRI of the 1985 Rahul show?" | Mild medial meniscus tear with small joint effusion |
-| "What was Priya's hemoglobin?" | 10.9 g/dL, flagged low |
+| "Is there a patient named Rahul Sharma?" | Two matches, then asks which one |
+| "The one born in 1990. What was his cholesterol?" | The value from his report |
+| "What was Priya's hemoglobin?" | The value, flagged low or normal as the report says |
 | "What was Priya's cholesterol?" | "Not found", because it isn't in her report |
 
-For every answer, compare it with the source report. Between test sessions, clear the chat history table so old answers don't affect new ones.
+Compare each answer with the source report.
+
+## API
+
+| Method | URL | What it does |
+|---|---|---|
+| POST | `/api/chat` | Send `{"message": "..."}`, get `{"reply": "..."}` |
+| GET | `/api/patients?name=` | Search patients (all if no name) |
+| POST, GET, PUT, DELETE | `/api/patients`, `/api/patients/{id}` | Patient CRUD |
+| POST | `/api/patients/{id}/reports` | Upload a report (multipart: `reportType`, `reportDate`, `file`) |
+| GET | `/api/patients/{id}/reports` | List a patient's reports |
+| GET, PUT, DELETE | `/api/reports/{id}` | Read, update or delete a report |
+| POST | `/api/admin/reindex` | Rebuild all report chunks (development only) |
 
 ## Project layout
 
 ```
-controllers/   REST endpoints (chat, patients, reports, admin)
-service/       Business logic (patients, reports, chat, report indexing)
-tools/         What the agent can do (patient tools, report search tool)
-config/        Spring AI setup (system prompt, memory, registered tools)
-entity/        Database table classes
+controllers/   REST endpoints
+service/       Business logic: patients, reports, chat, report indexing
+tools/         What the agent can do: patient tools, report search
+config/        Spring AI setup (system prompt, memory, tools) and S3 setup
+storage/       File storage interface and S3 implementation
+entity/        Database classes
 repository/    Database access
 dto/           Request and response shapes
 ```
 
-## Roadmap
-
-All items from the original roadmap are complete:
-
-- [x] Database design and CRUD APIs
-- [x] Chat endpoint with Spring AI
-- [x] Chat memory saved in PostgreSQL
-- [x] Agent tools for patient and report lookup
-- [x] Local models with Ollama
-- [x] pgvector, embeddings and chunking
-- [x] Report content search (RAG), scoped to one patient
-- [x] Simple browser chat page
-- [x] Report file storage with S3 (LocalStack for testing, through a separate document service)
-- [x] Download links for reports
-- [x] Upload endpoint that stores the file, saves the report row and indexes it in one step
-- [x] Auto-index on report create, update and delete
-- [x] PDF text extraction
-- [x] Separate chat history per user or tab
-- [x] Login, roles and access checks inside the tools
-- [x] Audit log of who looked at which patient
-- [x] Show source excerpts next to answers in the UI
-
 ## Limitations
 
-- **Scanned PDFs:** PDF text extraction works for text-based PDFs. Scanned/image-only PDFs may require OCR.
-- **Model reliability:** Small models can skip tools or misquote values, especially on CPU-only computers. Verify important values against the source report.
-- **Not medical advice:** The agent reports information found in source documents; it must not diagnose or replace clinical judgment.
-- **Security and compliance:** Authentication, role/access checks, and audit logging do not by themselves guarantee production readiness. Review authorization boundaries, secrets management, storage permissions, logging, backups, and applicable healthcare/privacy requirements before using real patient data.
+- **Text files only (`.txt`, `.md`).** PDFs need a text extraction step and scanned documents need OCR.
+- **Small local model.** It can still skip tools or misquote a value, and replies can take tens of seconds on a CPU-only machine.
+- **Uploads wait for embedding.** The request returns only after the report is searchable, so large reports are capped.
+- **Not medical advice.** The agent repeats what reports say. It never diagnoses.
 
-## Glossary
+## Glossary (for beginners)
 
 | Term | Meaning |
 |---|---|
-| Prompt | The text sent to the LLM |
-| System prompt | Standing rules given to the LLM on every request |
-| Token | A small piece of text (a word or part of one) that models count |
-| Hallucination | A confident answer that is made up |
-| Cosine similarity | A way to measure how close two embeddings are |
-| Metadata | Labels stored with a chunk (patient id, report id) used for filtering |
-| Presigned URL | A temporary download link generated for a private file |
+| LLM | A large language model, a program that writes text. It knows nothing about your data and forgets between requests. |
+| Tool calling | The LLM asks the app to run a small function, and the app runs it and returns the result. |
+| Agent | An LLM that chooses which tool to use and what to do with the result. |
+| Chunking | Cutting a long document into short passages that are easier to search. |
+| Embedding | A list of numbers that captures a text's meaning, so similar texts get similar numbers. |
+| Vector store | A database that finds the stored embeddings closest to a question. Here, pgvector. |
+| RAG | Retrieve relevant passages first, then let the LLM answer from them, like an open-book exam. |
+| Hallucination | A confident answer that is made up. |
+| Presigned URL | A temporary download link for a private file. |
+
 
 ## License
 
