@@ -30,6 +30,13 @@ public class Report {
     @PrePersist
     void onCreate() { this.createdAt = LocalDateTime.now(); }
 
+    @Column(name = "index_status", nullable = false)
+    private String indexStatus = "PENDING";
+
+    @Column(name = "chunk_count", nullable = false)
+    private int chunkCount;
+
+
     public Long getId() { return id; }
     public Long getPatientId() { return patientId; }
     public void setPatientId(Long patientId) { this.patientId = patientId; }
@@ -40,4 +47,8 @@ public class Report {
     public String getS3Key() { return s3Key; }
     public void setS3Key(String s3Key) { this.s3Key = s3Key; }
     public LocalDateTime getCreatedAt() { return createdAt; }
+    public String getIndexStatus() { return indexStatus; }
+    public void setIndexStatus(String indexStatus) { this.indexStatus = indexStatus; }
+    public int getChunkCount() { return chunkCount; }
+    public void setChunkCount(int chunkCount) { this.chunkCount = chunkCount; }
 }
